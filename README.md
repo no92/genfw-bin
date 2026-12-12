@@ -31,7 +31,7 @@ With Docker or Podman (and `qemu-user-static` for foreign arches):
 ```sh
 git clone --depth 1 --filter=blob:none --sparse https://github.com/tianocore/edk2.git
 git -C edk2 sparse-checkout set BaseTools/Source/C MdePkg/Include
-docker run --rm --platform linux/riscv64 -v "$PWD:/work" -w /work alpine:3.25 sh ./build.sh edk2 dist
+docker run --rm --platform linux/riscv64 -v "$PWD:/work" -w /work alpine:3.25 sh ./build.sh edk2 dist/GenFw-linux-riscv64
 ```
 
 Run `git -C edk2 clean -fdx` between arches, since edk2 builds in-tree.

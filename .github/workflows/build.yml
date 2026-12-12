@@ -93,8 +93,7 @@ jobs:
         run: |
           docker run --rm --platform "${{ matrix.platform }}" \
             -v "$PWD:/work" -w /work "$ALPINE_IMAGE" \
-            sh ./build.sh edk2 dist
-          mv dist/GenFw "dist/GenFw-linux-${{ matrix.arch }}"
+            sh ./build.sh edk2 "dist/GenFw-linux-${{ matrix.arch }}"
 
       - uses: actions/upload-artifact@v7
         with:
