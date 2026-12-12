@@ -1,0 +1,146 @@
+name: Build GenFw
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    # Daily; skipped automatically when edk2 master has not moved.
+    - cron: "17 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  EDK2_REPO: https://github.com/tianocore/edk2.git
+  ALPINE_IMAGE: alpine:3.25
+
+jobs:
+  resolve:
+    name: Resolve edk2 master
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.edk2.outputs.sha }}
+      short: ${{ steps.edk2.outputs.short }}
+      released: ${{ steps.edk2.outputs.released }}
+    steps:
+      - id: edk2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(git ls-remote "$EDK2_REPO" refs/heads/master | cut -f1)
+          test -n "$sha"
+          short=${sha:0:12}
+          if gh release view "edk2-$short" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            released=true
+          else
+            released=false
+          fi
+          echo "edk2 master: $sha (released: $released)"
+          {
+            echo "sha=$sha"
+            echo "short=$short"
+            echo "released=$released"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    name: GenFw (${{ matrix.arch }})
+    needs: resolve
+    # Scheduled runs only build when there is a new edk2 commit.
+    if: github.event_name != 'schedule' || needs.resolve.outputs.released != 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            platform: linux/amd64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
+          - arch: riscv64
+            platform: linux/riscv64
+            runner: ubuntu-24.04
+            qemu: true
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Fetch edk2 ${{ needs.resolve.outputs.short }}
+        env:
+          SHA: ${{ needs.resolve.outputs.sha }}
+        run: |
+          git init -q edk2
+          cd edk2
+          git remote add origin "$EDK2_REPO"
+          git sparse-checkout set BaseTools/Source/C MdePkg/Include
+          git fetch -q --depth 1 --filter=blob:none origin "$SHA"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+
+      - name: Set up QEMU
+        if: matrix.qemu
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: ${{ matrix.platform }}
+
+      - name: Build in Alpine (${{ matrix.platform }})
+        run: |
+          docker run --rm --platform "${{ matrix.platform }}" \
+            -v "$PWD:/work" -w /work "$ALPINE_IMAGE" \
+            sh ./build.sh edk2 dist
+          mv dist/GenFw "dist/GenFw-linux-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: GenFw-linux-${{ matrix.arch }}
+          path: dist/GenFw-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [resolve, build]
+    if: >-
+      github.event_name != 'pull_request' &&
+      github.ref == 'refs/heads/master' &&
+      needs.resolve.outputs.released != 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.resolve.outputs.sha }}
+          SHORT: ${{ needs.resolve.outputs.short }}
+        run: |
+          cd dist
+          chmod +x GenFw-linux-*
+          curl -fsSL "https://raw.githubusercontent.com/tianocore/edk2/$SHA/License.txt" -o edk2-License.txt
+          sha256sum GenFw-linux-* > SHA256SUMS
+          cat SHA256SUMS
+          cat > notes.md <<EOF
+          Statically linked (musl) GenFw built from tianocore/edk2 master at
+          [\`$SHORT\`](https://github.com/tianocore/edk2/commit/$SHA).
+
+          Binaries for Linux x86_64, aarch64 and riscv64. They have no runtime
+          dependencies and should run on any Linux distribution.
+          GenFw is licensed under BSD-2-Clause-Patent, see \`edk2-License.txt\`.
+          EOF
+          gh release create "edk2-$SHORT" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "GenFw edk2-$SHORT ($(date -u +%Y-%m-%d))" \
+            --notes-file notes.md \
+            --latest \
+            GenFw-linux-* SHA256SUMS edk2-License.txt
